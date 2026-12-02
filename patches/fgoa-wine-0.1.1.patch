@@ -1,0 +1,165 @@
+diff --git a/scripts/launch.py b/scripts/launch.py
+index d160ac0..fa35526 100755
+--- a/scripts/launch.py
++++ b/scripts/launch.py
+@@ -21,2 +21,3 @@ import subprocess
+ import sys
++import tempfile
+
+@@ -91,3 +92,3 @@ def ensure_active_card(root):
+ def load_config(root):
+-    with open(os.path.join(root, "App", "fgo-launcher.json"), encoding="utf-8") as fh:
++    with open(os.path.join(root, "App", "fgo-launcher.json"), encoding="utf-8-sig") as fh:
+         cfg = json.load(fh)
+@@ -102,5 +103,6 @@ def load_config(root):
+     if cabinet not in ("server", "satellite"):
+-        cabinet = "saved"
++        cabinet = "server" if cfg.get("gameVersion") == "11.51" else "saved"
+     return dict(mode=mode,
+                 cabinet=cabinet,
++                version=cfg.get("gameVersion"),
+                 width=int(cfg.get("resolutionWidth") or 1280),
+@@ -112,2 +114,21 @@ def load_config(root):
+
++def write_amdaemon_config(directory, version):
++    # The 11.51 hook passes this file to AMDaemon when ago.exe starts it.
++    config = {
++        "credit": {"max_credit": 99},
++        "allnet_auth": {"develop_version": version},
++        # Standalone play has no payment hardware. Thinca can raise error 0087
++        # under Wine. Without Thinca, AimePay requires its own resource path.
++        # The separate Aime card reader stays enabled in the base configuration.
++        "emoney": {"enable": False},
++        "aimepay": {"enable": False},
++    }
++    target = os.path.join(directory, "amdaemon_main.json")
++    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory,
++                                     prefix=".amdaemon-main-", delete=False) as staged:
++        json.dump(config, staged, indent=2)
++        staged.write("\n")
++    os.replace(staged.name, target)
++
++
+ def set_ini(text, section, key, value):
+@@ -141,2 +162,3 @@ def main():
+     cfg = load_config(root)
++    modern = cfg["version"] == "11.51"
+     # mode and resolution may arrive as arguments (the launcher passes them to FGO_Launcher.ps1)
+@@ -191,2 +213,4 @@ def main():
+         fh.write(text)
++    if modern:
++        write_amdaemon_config(os.path.dirname(target), cfg["version"])
+
+@@ -201,3 +225,3 @@ def main():
+     zh_hook = False
+-    if os.path.isfile(zh_path):
++    if not modern and os.path.isfile(zh_path):
+         with open(zh_path, "rb") as fh:
+@@ -226,2 +250,11 @@ def main():
+               file=sys.stderr)
++    if modern:
++        env.update({
++            "FGO_AFT_ENABLE": "1",
++            "FGO_SESSION_ROOT": device + "\\runtime",
++            # Mesa 26.1.2 can crash during threaded program linking. Its GLSL parser
++            # also rejects the fog shader's extension directive after declarations.
++            "mesa_glthread": "false",
++            "allow_glsl_extension_directive_midshader": "true",
++        })
+     if cfg["mode"] == "borderless":
+@@ -230,4 +263,16 @@ def main():
+
++    if "--print-args" not in sys.argv and "--run" not in sys.argv:
++        print(f"ini: {target}  ({cfg['mode']} {cfg['width']}x{cfg['height']} "
++              f"{native_render_argument(cfg['width'], cfg['height'])})")
++        return 0
++
+     G = game
+-    args = ["inject.exe", "-d", "-k", G + "\\fgoglcompat.dll", "-k", G + "\\fgohook.dll"]
++    args = ["inject.exe", "-d"]
++    if modern:
++        feedback = os.path.join(REPO_DIR, "shim", "game", "fgoa-window-feedback.dll")
++        if not os.path.isfile(feedback):
++            print(f"Missing Wine window-feedback compatibility DLL: {feedback}", file=sys.stderr)
++            return 1
++        args += ["-k", "Z:" + feedback.replace("/", "\\")]
++    args += ["-k", G + "\\fgoglcompat.dll", "-k", G + "\\fgohook.dll"]
+     if zh_hook:
+@@ -249,7 +294,2 @@ def main():
+
+-    if "--run" not in sys.argv:
+-        print(f"ini: {target}  ({cfg['mode']} {cfg['width']}x{cfg['height']} "
+-              f"{native_render_argument(cfg['width'], cfg['height'])})")
+-        return 0
+-
+     # Which driver Wine uses. Wine takes its Wayland driver whenever WAYLAND_DISPLAY is set, and
+diff --git a/scripts/server.sh b/scripts/server.sh
+index 15b7ab5..fa87c4e 100755
+--- a/scripts/server.sh
++++ b/scripts/server.sh
+@@ -69,2 +69,7 @@ fi
+
++if [ "${1:-}" = "db-only" ]; then
++    echo "MariaDB is ready (database-only mode)"
++    exit 0
++fi
++
+ if ! port_up "$HTTP_PORT"; then
+diff --git a/shim/handlers/FGO_EnvironmentCheck.py b/shim/handlers/FGO_EnvironmentCheck.py
+index 9f14ed3..8bf6cb5 100644
+--- a/shim/handlers/FGO_EnvironmentCheck.py
++++ b/shim/handlers/FGO_EnvironmentCheck.py
+@@ -23,3 +23,8 @@ REQUIRED = [
+ FOLDERS = ["App", "AMFS", "GameData", "DEVICE", "logs", "Server/state"]
+-PORTS = [("ALL.Net", 777), ("billing", 9999), ("AimeDB", 7777), ("MariaDB", 8889)]
++PORTS = [
++    ("ALL.Net", int(os.environ.get("FGOA_HTTP_PORT") or common.CONF.get("FGOA_HTTP_PORT") or 777)),
++    ("billing", 9999),
++    ("AimeDB", 7777),
++    ("MariaDB", int(os.environ.get("FGOA_DB_PORT") or common.CONF.get("FGOA_DB_PORT") or 8889)),
++]
+ EN_PATCH = "App/zh/en-patch.json"
+@@ -66,4 +71,3 @@ def main():
+     en = os.path.isfile(os.path.join(root, EN_PATCH))
+-    print(f"[{'OK' if en else 'INFO'}] English dataset: "
+-          f"{'applied (App/zh/en-patch.json present)' if en else 'not applied — run scripts/apply-en.py'}")
++    print(f"[INFO] English patch marker: {'present' if en else 'missing'} (App/zh/en-patch.json)")
+     print(f"        backups: {'yes' if os.path.isdir(os.path.join(root, OVERLAY_BACKUP)) else 'no'} "
+diff --git a/shim/handlers/Start-FGOLocalServer.py b/shim/handlers/Start-FGOLocalServer.py
+index c316ee2..1ec13cc 100644
+--- a/shim/handlers/Start-FGOLocalServer.py
++++ b/shim/handlers/Start-FGOLocalServer.py
+@@ -130,2 +130,17 @@ def main():
+
++    if any(a.lower() == "-databaseonly" for a in argv):
++        if any(common.port_open(port) for port in PORTS):
++            print("Stop ARTEMiS before account management.",
++                  file=sys.stderr)
++            return 10
++
++        with open(lock_path, "a") as db_lock:
++            fcntl.flock(db_lock, fcntl.LOCK_EX)
++            if any(common.port_open(port) for port in PORTS):
++                return 10
++            return common.run(
++                ["bash", common.script("server.sh"), "db-only"],
++                timeout=HOLDER_TIMEOUT
++            )
++
+     if all(common.port_open(port) for port in PORTS) and health_ok():
+diff --git a/shim/pwsh-shim.sh b/shim/pwsh-shim.sh
+index 615921e..45c3ec8 100755
+--- a/shim/pwsh-shim.sh
++++ b/shim/pwsh-shim.sh
+@@ -74,3 +74,4 @@ if [ "$mode" = file ]; then
+     case "$base" in
+-        FGO_Launcher.ps1)                 handler=FGO_Launcher ;;
++        FGO_Launcher.ps1|FGOAC_Launcher.ps1|FGOAC_Launcher.generated.ps1)
++                                         handler=FGO_Launcher ;;
+         Start-FGOLocalServer.ps1)         handler=Start-FGOLocalServer ;;
+@@ -79,3 +80,4 @@ if [ "$mode" = file ]; then
+         Apply-EN-Patch.ps1)               handler=Apply-EN-Patch ;;
+-        FGO_EnvironmentCheck.ps1)         handler=FGO_EnvironmentCheck ;;
++        FGO_EnvironmentCheck.ps1|FGOAC_EnvironmentCheck.ps1)
++                                         handler=FGO_EnvironmentCheck ;;
+         FGO_StartupChecks.ps1)            handler=FGO_StartupChecks ;;

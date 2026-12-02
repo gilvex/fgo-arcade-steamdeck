@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=FGO Arcade Launcher
+Exec="/home/deck/Games/FGOArcade/FGO Arcade Launcher.sh"
+Path=/home/deck/Games/FGOArcade
+Terminal=false
