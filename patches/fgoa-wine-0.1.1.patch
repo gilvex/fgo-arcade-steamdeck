@@ -1,5 +1,30 @@
+diff --git a/scripts/apply-en.py b/scripts/apply-en.py
+index 23e9e4c..df993c4 100755
+--- a/scripts/apply-en.py
++++ b/scripts/apply-en.py
+@@ -285,2 +285,8 @@ def main():
+     mode = "verify" if "--verify" in sys.argv else ("apply" if "--apply" in sys.argv else "plan")
++    config_path = os.path.join(root, "App", "fgo-launcher.json")
++    if mode == "apply" and os.path.isfile(config_path):
++        with open(config_path, encoding="utf-8-sig") as fh:
++            if json.load(fh).get("gameVersion") == "11.51":
++                print("The 11.00 English overlay cannot be applied to game 11.51.", file=sys.stderr)
++                return 1
+     payload_copied, manifest_total, payload_separate, payload_problems = overlay_payload(root, mode)
+@@ -294,5 +300,4 @@ def main():
+     if mode == "apply":
+-        cfg_path = os.path.join(root, "App", "fgo-launcher.json")
+         try:
+-            with open(cfg_path, encoding="utf-8") as fh:
++            with open(config_path, encoding="utf-8-sig") as fh:
+                 cfg = json.load(fh)
+@@ -300,3 +305,3 @@ def main():
+                 cfg["chineseEnabled"] = True
+-                with open(cfg_path, "w", encoding="utf-8") as fh:
++                with open(config_path, "w", encoding="utf-8") as fh:
+                     json.dump(cfg, fh, ensure_ascii=False, indent=2)
 diff --git a/scripts/launch.py b/scripts/launch.py
-index d160ac0..fa35526 100755
+index d160ac0..2f14fc7 100755
 --- a/scripts/launch.py
 +++ b/scripts/launch.py
 @@ -21,2 +21,3 @@ import subprocess
@@ -19,13 +44,15 @@ index d160ac0..fa35526 100755
                  cabinet=cabinet,
 +                version=cfg.get("gameVersion"),
                  width=int(cfg.get("resolutionWidth") or 1280),
-@@ -112,2 +114,21 @@ def load_config(root):
+@@ -112,2 +114,23 @@ def load_config(root):
 
 +def write_amdaemon_config(directory, version):
 +    # The 11.51 hook passes this file to AMDaemon when ago.exe starts it.
 +    config = {
 +        "credit": {"max_credit": 99},
 +        "allnet_auth": {"develop_version": version},
++        # Standalone cabinets can get stuck waiting for ALL.Net accounting.
++        "allnet_accounting": {"enable": False},
 +        # Standalone play has no payment hardware. Thinca can raise error 0087
 +        # under Wine. Without Thinca, AimePay requires its own resource path.
 +        # The separate Aime card reader stays enabled in the base configuration.
@@ -41,21 +68,21 @@ index d160ac0..fa35526 100755
 +
 +
  def set_ini(text, section, key, value):
-@@ -141,2 +162,3 @@ def main():
+@@ -141,2 +164,3 @@ def main():
      cfg = load_config(root)
 +    modern = cfg["version"] == "11.51"
      # mode and resolution may arrive as arguments (the launcher passes them to FGO_Launcher.ps1)
-@@ -191,2 +213,4 @@ def main():
+@@ -191,2 +215,4 @@ def main():
          fh.write(text)
 +    if modern:
 +        write_amdaemon_config(os.path.dirname(target), cfg["version"])
 
-@@ -201,3 +225,3 @@ def main():
+@@ -201,3 +227,3 @@ def main():
      zh_hook = False
 -    if os.path.isfile(zh_path):
 +    if not modern and os.path.isfile(zh_path):
          with open(zh_path, "rb") as fh:
-@@ -226,2 +250,11 @@ def main():
+@@ -226,2 +252,11 @@ def main():
                file=sys.stderr)
 +    if modern:
 +        env.update({
@@ -67,7 +94,7 @@ index d160ac0..fa35526 100755
 +            "allow_glsl_extension_directive_midshader": "true",
 +        })
      if cfg["mode"] == "borderless":
-@@ -230,4 +263,16 @@ def main():
+@@ -230,4 +265,16 @@ def main():
 
 +    if "--print-args" not in sys.argv and "--run" not in sys.argv:
 +        print(f"ini: {target}  ({cfg['mode']} {cfg['width']}x{cfg['height']} "
@@ -85,7 +112,7 @@ index d160ac0..fa35526 100755
 +        args += ["-k", "Z:" + feedback.replace("/", "\\")]
 +    args += ["-k", G + "\\fgoglcompat.dll", "-k", G + "\\fgohook.dll"]
      if zh_hook:
-@@ -249,7 +294,2 @@ def main():
+@@ -249,7 +296,2 @@ def main():
 
 -    if "--run" not in sys.argv:
 -        print(f"ini: {target}  ({cfg['mode']} {cfg['width']}x{cfg['height']} "
