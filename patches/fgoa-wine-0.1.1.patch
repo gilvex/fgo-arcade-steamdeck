@@ -24,27 +24,92 @@ index 23e9e4c..df993c4 100755
 +                with open(config_path, "w", encoding="utf-8") as fh:
                      json.dump(cfg, fh, ensure_ascii=False, indent=2)
 diff --git a/scripts/launch.py b/scripts/launch.py
-index d160ac0..2f14fc7 100755
+index d160ac0..352afe2 100755
 --- a/scripts/launch.py
 +++ b/scripts/launch.py
 @@ -21,2 +21,3 @@ import subprocess
  import sys
 +import tempfile
 
-@@ -91,3 +92,3 @@ def ensure_active_card(root):
+@@ -26,2 +27,3 @@ NET = dict(server="192.168.100.1", subnet="192.168.100.0", addrSuffix=11, router
+ PORTS = dict(http=777, billing=9999, aime=7777)
++TARGET_FRAME_RATES = (60, 90, 120, 144, 240)
+
+@@ -90,4 +92,57 @@ def ensure_active_card(root):
+
++def supported_int(value, choices, default):
++    try:
++        number = int(str(value))
++    except ValueError:
++        return default
++    return number if number in choices else default
++
++
++def scooby_graphics_env(graphics, requested_fps):
++    """Translate the 11.51 performance settings used by FGOAC_Launcher.generated.ps1."""
++    if not isinstance(graphics, dict):
++        graphics = {}
++    high_fps = graphics.get("highFpsV2") is True
++    target = supported_int(requested_fps, TARGET_FRAME_RATES, 60)
++    legacy_low = graphics.get("qualitySchema") is None and graphics.get("ultraLowQuality") is True
++    env = {
++        "FGO_TARGET_FPS": str(target if high_fps else 60),
++        "FGO_HIGH_FPS_V2": "1" if high_fps else "0",
++        "FGO_VSYNC": "1" if graphics.get("vsync") is True else "0",
++        "FGO_AMD_PRESENT_SYNC": "1" if graphics.get("amdPresentSync") is True else "0",
++    }
++    for key, variable, choices, default, low in (
++        ("renderScale", "FGO_RENDER_SCALE", (100, 125, 150, 200), 100, 100),
++        ("smaa", "FGO_SMAA", (0, 1, 2), 0, 0),
++        ("shadowResolution", "FGO_SHADOW_RESOLUTION", (1024, 2048, 4096), 0, None),
++        ("anisotropy", "FGO_ANISOTROPY", (1, 2, 4, 8, 16), 16, None),
++        ("sceneDetail", "FGO_SCENE_DETAIL", (0, 1, 2, 3), 0, 3),
++        ("sceneModel", "FGO_SCENE_MODEL", (0, 1, 2, 3), 0, 0),
++        ("characterModel", "FGO_CHARACTER_MODEL", (0, 1, 2, 3), 0, 0),
++        ("sceneTexture", "FGO_SCENE_TEXTURE", (0, 1, 2, 3), 0, 3),
++        ("particleQuality", "FGO_PARTICLE_QUALITY", (0, 25, 50, 75, 100), 100, 0),
++        ("shadowPercent", "FGO_SHADOW_PERCENT", (0, 25, 50, 75, 100), 100, 0),
++    ):
++        value = supported_int(graphics.get(key), choices, default)
++        env[variable] = str(low if legacy_low and low is not None else value)
++    env["FGO_GRASS_DETAIL"] = env["FGO_SCENE_MODEL"]
++    env["FGO_VEGETATION_MODEL"] = env["FGO_SCENE_MODEL"]
++    for key, variable, default in (
++        ("motionBlur", "FGO_MOTION_BLUR", False),
++        ("depthOfField", "FGO_DEPTH_OF_FIELD", True),
++        ("bloom", "FGO_BLOOM", True),
++        ("volumeFog", "FGO_VOLUME_FOG", True),
++        ("reflections", "FGO_REFLECTIONS", True),
++        ("ambientOcclusion", "FGO_AMBIENT_OCCLUSION", True),
++        ("grass", "FGO_GRASS", True),
++        ("vegetation", "FGO_VEGETATION", True),
++    ):
++        value = graphics.get(key)
++        enabled = value if isinstance(value, bool) else default
++        env[variable] = "1" if enabled and not legacy_low else "0"
++    return env
++
++
  def load_config(root):
 -    with open(os.path.join(root, "App", "fgo-launcher.json"), encoding="utf-8") as fh:
 +    with open(os.path.join(root, "App", "fgo-launcher.json"), encoding="utf-8-sig") as fh:
          cfg = json.load(fh)
-@@ -102,5 +103,6 @@ def load_config(root):
+@@ -102,8 +157,12 @@ def load_config(root):
      if cabinet not in ("server", "satellite"):
 -        cabinet = "saved"
 +        cabinet = "server" if cfg.get("gameVersion") == "11.51" else "saved"
      return dict(mode=mode,
                  cabinet=cabinet,
 +                version=cfg.get("gameVersion"),
++                language=cfg.get("gameLanguage") or ("zh" if cfg.get("chineseEnabled") else "ja"),
++                graphics=cfg.get("graphics"),
                  width=int(cfg.get("resolutionWidth") or 1280),
-@@ -112,2 +114,23 @@ def load_config(root):
+                 height=int(cfg.get("resolutionHeight") or 720),
+-                fps=int(cfg.get("targetFps") or 60),
++                fps=(supported_int(cfg.get("targetFps"), TARGET_FRAME_RATES, 60)
++                     if cfg.get("gameVersion") == "11.51" else int(cfg.get("targetFps") or 60)),
+                 input=cfg.get("inputMode") if cfg.get("inputMode") in ("xinput", "keyboard") else "xinput",
+@@ -112,2 +171,23 @@ def load_config(root):
 
 +def write_amdaemon_config(directory, version):
 +    # The 11.51 hook passes this file to AMDaemon when ago.exe starts it.
@@ -68,33 +133,69 @@ index d160ac0..2f14fc7 100755
 +
 +
  def set_ini(text, section, key, value):
-@@ -141,2 +164,3 @@ def main():
+@@ -141,2 +221,23 @@ def main():
      cfg = load_config(root)
 +    modern = cfg["version"] == "11.51"
++    language = cfg["language"]
++    # Scooby saves its own language ID every time Play is pressed. Keep its English
++    # toggle and use the combined 11.51 pack when it is installed on the Deck.
++    if (modern and language in ("en", "en-fgoac")
++            and os.path.isfile(os.path.join(root, "App", "Localization", "en-deck", "language.json"))):
++        language = "en-deck"
++    localization = modern and language != "ja"
++    if localization:
++        if not isinstance(language, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,31}", language):
++            print("Invalid gameLanguage in App/fgo-launcher.json.", file=sys.stderr)
++            return 1
++        for path in ("fgoassets.dll", "fgozh.dll"):
++            if not os.path.isfile(os.path.join(root, "App", path)):
++                print(f"Game language {language} requires App/{path}.", file=sys.stderr)
++                return 1
++        with open(os.path.join(root, "App", "fgozh.dll"), "rb") as fh:
++            symbols = fh.read()
++        if b"FgoLocalizationOnlyV1\x00" not in symbols or b"FgoRoomContractV1\x00" in symbols:
++            print("App/fgozh.dll must match the 11.51 localization module.", file=sys.stderr)
++            return 1
      # mode and resolution may arrive as arguments (the launcher passes them to FGO_Launcher.ps1)
-@@ -191,2 +215,4 @@ def main():
+@@ -191,2 +292,4 @@ def main():
          fh.write(text)
 +    if modern:
 +        write_amdaemon_config(os.path.dirname(target), cfg["version"])
 
-@@ -201,3 +227,3 @@ def main():
+@@ -201,3 +304,3 @@ def main():
      zh_hook = False
 -    if os.path.isfile(zh_path):
 +    if not modern and os.path.isfile(zh_path):
          with open(zh_path, "rb") as fh:
-@@ -226,2 +252,11 @@ def main():
+@@ -226,2 +329,27 @@ def main():
                file=sys.stderr)
 +    if modern:
++        env.update(scooby_graphics_env(cfg["graphics"], cfg["fps"]))
 +        env.update({
 +            "FGO_AFT_ENABLE": "1",
++            "FGO_LOCALIZATION_LANGUAGE": language,
++            "FGO_ZH_ENABLED": "1" if language == "zh" else "0",
 +            "FGO_SESSION_ROOT": device + "\\runtime",
 +            # Mesa 26.1.2 can crash during threaded program linking. Its GLSL parser
 +            # also rejects the fog shader's extension directive after declarations.
 +            "mesa_glthread": "false",
 +            "allow_glsl_extension_directive_midshader": "true",
 +        })
++        # The Deck OpenGL proxy binds the vertex buffers for AFT's skinning shaders.
++        # A relative link in App opts this installation into the Wine-specific fix.
++        proxy = os.path.join(root, "App", "opengl32.dll")
++        skinning = os.path.join(REPO_DIR, "shim", "game", "fgoa-skinning.dll")
++        if os.path.isfile(proxy) and os.path.isfile(skinning) and os.path.samefile(proxy, skinning):
++            if not os.path.isfile(os.path.join(root, "App", "opengl32real.dll")):
++                print("Missing App/opengl32real.dll link to Wine's 64-bit opengl32.dll.",
++                      file=sys.stderr)
++                return 1
++            overrides = os.environ.get("WINEDLLOVERRIDES", "")
++            env["WINEDLLOVERRIDES"] = ";".join(filter(None, (overrides, "opengl32=n,b")))
++            env["FGO_REPAIR_SKINNING"] = "1"
++            env["radeonsi_no_infinite_interp"] = "true"
      if cfg["mode"] == "borderless":
-@@ -230,4 +265,16 @@ def main():
+@@ -230,4 +358,18 @@ def main():
 
 +    if "--print-args" not in sys.argv and "--run" not in sys.argv:
 +        print(f"ini: {target}  ({cfg['mode']} {cfg['width']}x{cfg['height']} "
@@ -111,8 +212,10 @@ index d160ac0..2f14fc7 100755
 +            return 1
 +        args += ["-k", "Z:" + feedback.replace("/", "\\")]
 +    args += ["-k", G + "\\fgoglcompat.dll", "-k", G + "\\fgohook.dll"]
++    if localization:
++        args += ["-k", G + "\\fgoassets.dll", "-k", G + "\\fgozh.dll"]
      if zh_hook:
-@@ -249,7 +296,2 @@ def main():
+@@ -249,7 +391,2 @@ def main():
 
 -    if "--run" not in sys.argv:
 -        print(f"ini: {target}  ({cfg['mode']} {cfg['width']}x{cfg['height']} "
@@ -133,24 +236,28 @@ index 15b7ab5..fa87c4e 100755
 +
  if ! port_up "$HTTP_PORT"; then
 diff --git a/shim/handlers/FGO_EnvironmentCheck.py b/shim/handlers/FGO_EnvironmentCheck.py
-index 9f14ed3..8bf6cb5 100644
+index 9f14ed3..b2f4ad4 100644
 --- a/shim/handlers/FGO_EnvironmentCheck.py
 +++ b/shim/handlers/FGO_EnvironmentCheck.py
-@@ -23,3 +23,8 @@ REQUIRED = [
+@@ -23,4 +23,8 @@ REQUIRED = [
  FOLDERS = ["App", "AMFS", "GameData", "DEVICE", "logs", "Server/state"]
 -PORTS = [("ALL.Net", 777), ("billing", 9999), ("AimeDB", 7777), ("MariaDB", 8889)]
+-EN_PATCH = "App/zh/en-patch.json"
 +PORTS = [
 +    ("ALL.Net", int(os.environ.get("FGOA_HTTP_PORT") or common.CONF.get("FGOA_HTTP_PORT") or 777)),
 +    ("billing", 9999),
 +    ("AimeDB", 7777),
 +    ("MariaDB", int(os.environ.get("FGOA_DB_PORT") or common.CONF.get("FGOA_DB_PORT") or 8889)),
 +]
- EN_PATCH = "App/zh/en-patch.json"
-@@ -66,4 +71,3 @@ def main():
-     en = os.path.isfile(os.path.join(root, EN_PATCH))
+ OVERLAY_BACKUP = "_en-overlay-backup"
+@@ -65,5 +69,5 @@ def main():
+
+-    en = os.path.isfile(os.path.join(root, EN_PATCH))
 -    print(f"[{'OK' if en else 'INFO'}] English dataset: "
 -          f"{'applied (App/zh/en-patch.json present)' if en else 'not applied — run scripts/apply-en.py'}")
-+    print(f"[INFO] English patch marker: {'present' if en else 'missing'} (App/zh/en-patch.json)")
++    markers = ("App/fgoac-patch.json", "App/zh/en-patch.json")
++    marker = next((p for p in markers if os.path.isfile(os.path.join(root, p))), None)
++    print(f"[INFO] English patch marker: {marker or 'missing'}")
      print(f"        backups: {'yes' if os.path.isdir(os.path.join(root, OVERLAY_BACKUP)) else 'no'} "
 diff --git a/shim/handlers/Start-FGOLocalServer.py b/shim/handlers/Start-FGOLocalServer.py
 index c316ee2..1ec13cc 100644
